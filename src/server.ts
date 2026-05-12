@@ -1,7 +1,22 @@
 import express, { Request, Response, NextFunction } from "express";
 import * as dotenv from "dotenv";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 
 dotenv.config();
+
+const WEBHOOK_LOG = path.join(process.cwd(), "webhook.log");
+console.log("Webhook log path:", WEBHOOK_LOG);
+function logWebhook(line: string) {
+  const entry = `[${new Date().toISOString()}] ${line}\n`;
+  try {
+    fs.appendFileSync(WEBHOOK_LOG, entry);
+  } catch (e) {
+    console.error("logWebhook write error:", e);
+  }
+  process.stdout.write(line + "\n");
+}
 
 const app = express();
 app.use(express.json());
@@ -20,7 +35,7 @@ app.get("/health", (_req: Request, res: Response) => {
 // --- POST /voicebot/template ---
 // สร้าง call template ครั้งเดียวต่องาน — BOTNOI จัดการ TTS/DTMF/fallback เอง
 app.post("/voicebot/template", async (req: Request, res: Response) => {
-  const { event_name = "Call Heart", speaker_id = "2" } = req.body as {
+  const { event_name = "อีเวนท์คอนเฟิร์ม", speaker_id = "5" } = req.body as {
     event_name?: string;
     speaker_id?: string;
   };
@@ -29,10 +44,10 @@ app.post("/voicebot/template", async (req: Request, res: Response) => {
   if (!apiKey) { res.status(500).json({ error: "BOTNOI_API_KEY not configured" }); return; }
 
   const payload = {
-    message:          `สวัสดีครับ นี่คือระบบแจ้งเตือนอัตโนมัติจากทีมงาน ${event_name} ขณะนี้โทรมาเพื่อยืนยันการเข้าร่วมงานของคุณ กรุณากด 1 เพื่อยืนยันว่าจะเข้าร่วม หรือกด 2 หากไม่สะดวก`,
-    confirm_message:  `ขอบคุณมากครับ ได้รับการยืนยันเรียบร้อยแล้ว เราจะส่งรายละเอียดงานให้ทางข้อความอีกครั้ง ขอบคุณและพบกันในงานครับ สวัสดีครับ`,
-    decline_message:  `ได้รับทราบครับ ขอบคุณที่แจ้งให้ทราบ หากเปลี่ยนใจสามารถติดต่อทีมงานได้โดยตรงครับ ขอบคุณครับ สวัสดีครับ`,
-    fallback_message: `ขออภัยครับ ไม่สามารถรับการยืนยันได้ในขณะนี้ ทีมงานจะติดต่อกลับในภายหลังครับ สวัสดีครับ`,
+    message:          `สวัสดีครับ นี่คือระบบแจ้งเตือนอัตโนมัติจากทีมงาน ${event_name} ขณะนี้โทรมาเพื่อยืนยันการเข้าร่วมงานของคุณ คุณสะดวกไปร่วมงานไหมครับ`,
+    confirm_message:  `ขอบคุณมากครับ ขอบคุณที่ยืนยันนะครับ เราจะส่งรายละเอียดงานให้ทางข้อความอีกครั้งนะครับ แล้วพบกันในงานครับ สวัสดีครับ`,
+    decline_message:  `ขอบคุณที่แจ้งให้ทราบนะครับ หากเปลี่ยนใจหรือต้องการสอบถามเพิ่มเติม สามารถติดต่อกลับมาได้เลยนะครับ ขอบคุณครับ สวัสดีครับ`,
+    fallback_message: `ขออภัยด้วยนะครับ ดูเหมือนยังไม่ได้รับการยืนยัน เดี๋ยวจะติดต่อกลับใหม่อีกครั้งนะครับ ขอบคุณครับ สวัสดีครับ`,
     org_name:         event_name,
     speaker_id,
   };
@@ -94,6 +109,39 @@ app.post("/voicebot/call", async (req: Request, res: Response) => {
   } catch (err) {
     res.status(502).json({ error: "NETWORK_ERR", message: (err as Error).message });
   }
+});
+
+// --- POST /webhook ---
+// รับผลการโทรจาก BOTNOI หลังจบสาย
+// Payload: { outbound_id, org_name, phone_number, appointment_date, appointment_time,
+//            status ("completed"), action ("Confirm"|"Decline"|...), outbound_start,
+//            conversation_log, audio_url }
+app.post("/webhook", (req: Request, res: Response) => {
+  const payload = req.body as Record<string, unknown>;
+
+  logWebhook("[WEBHOOK] raw payload: " + JSON.stringify(payload));
+
+  // ตอบ 200 ก่อนเสมอ — BOTNOI retry ถ้าไม่ได้รับ 2xx
+  res.status(200).json({ received: true });
+
+  const outboundId = String(payload.outbound_id ?? "(unknown)");
+  const phone      = String(payload.phone_number  ?? "(unknown)");
+  const action     = String(payload.action        ?? "(unknown)");
+  const audioUrl   = String(payload.audio_url     ?? "");
+
+  const ACTION_MAP: Record<string, string> = {
+    confirm:    "ยืนยันแล้ว ✅",
+    yes:        "ยืนยันแล้ว ✅",
+    decline:    "ไม่เข้าร่วม ❌",
+    no:         "ไม่เข้าร่วม ❌",
+    no_answer:  "ไม่รับสาย 📵",
+    voicemail:  "Voicemail 📼",
+    no_response:"ไม่มีการตอบสนอง ⏳",
+  };
+
+  const mapped = ACTION_MAP[action.toLowerCase()] ?? `(unmapped action: ${action})`;
+  logWebhook(`[WEBHOOK] outbound_id=${outboundId} | phone=${phone} | action=${action} → ${mapped}`);
+  if (audioUrl) logWebhook(`[WEBHOOK] audio_url=${audioUrl}`);
 });
 
 // --- 404 fallback ---
